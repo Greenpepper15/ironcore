@@ -4,6 +4,7 @@
 package controllers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -369,9 +370,21 @@ func (r *MachineReconciler) shouldUpdateVolume(iriVolume, desiredIRIVolume *iri.
 		return true
 	}
 
+	// A changed encryption passphrase is passed on in place. The machine
+	// got the volume key at attach, so the disk can stay attached.
+	if encryptionDataChanged(iriVolume.Connection.EncryptionData, desiredIRIVolume.Connection.EncryptionData) {
+		return true
+	}
+
 	// TODO: Add support for credential rotation
 
 	return false
+}
+
+// encryptionDataChanged reports whether both volumes are encrypted and
+// their encryption data differs.
+func encryptionDataChanged(current, desired map[string][]byte) bool {
+	return len(current) > 0 && len(desired) > 0 && !maps.EqualFunc(current, desired, bytes.Equal)
 }
 
 func (r *MachineReconciler) getNewIRIVolumesForMachine(

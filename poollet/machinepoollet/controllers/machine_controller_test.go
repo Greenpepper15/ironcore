@@ -997,6 +997,97 @@ var _ = Describe("MachineController", func() {
 		})))
 	})
 
+	It("should update the encryption data of an attached volume in place", func(ctx SpecContext) {
+		newSecret := func(key string) *corev1.Secret {
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Namespace: ns.Name, GenerateName: "encryption-"},
+				Data:       map[string][]byte{"encryptionKey": []byte(key)},
+			}
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+			DeferCleanup(k8sClient.Delete, secret)
+			return secret
+		}
+		newVolume := func(handle string, encryption *storagev1alpha1.VolumeEncryption) *storagev1alpha1.Volume {
+			volume := &storagev1alpha1.Volume{
+				ObjectMeta: metav1.ObjectMeta{Namespace: ns.Name, GenerateName: "volume-"},
+				Spec:       storagev1alpha1.VolumeSpec{Encryption: encryption},
+			}
+			Expect(k8sClient.Create(ctx, volume)).To(Succeed())
+			DeferCleanup(k8sClient.Delete, volume)
+			Eventually(UpdateStatus(volume, func() {
+				volume.Status.State = storagev1alpha1.VolumeStateAvailable
+				volume.Status.Access = &storagev1alpha1.VolumeAccess{Driver: "test", Handle: handle}
+			})).Should(Succeed())
+			return volume
+		}
+		encryptionData := func(volumes []*iri.Volume) []string {
+			res := make([]string, 0, len(volumes))
+			for _, volume := range volumes {
+				res = append(res, volume.Name+"="+string(volume.Connection.GetEncryptionData()["encryptionKey"]))
+			}
+			return res
+		}
+
+		By("creating an encrypted volume and a second volume")
+		oldSecret, rotatedSecret := newSecret("old-passphrase"), newSecret("new-passphrase")
+		encrypted := newVolume("encrypted", &storagev1alpha1.VolumeEncryption{
+			SecretRef: corev1.LocalObjectReference{Name: oldSecret.Name},
+		})
+		other := newVolume("other", nil)
+
+		By("creating a machine with the encrypted volume")
+		machine := &computev1alpha1.Machine{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns.Name, GenerateName: "machine-"},
+			Spec: computev1alpha1.MachineSpec{
+				MachineClassRef: corev1.LocalObjectReference{Name: mc.Name},
+				MachinePoolRef:  &corev1.LocalObjectReference{Name: mp.Name},
+				Volumes: []computev1alpha1.Volume{
+					{
+						Name:   "encrypted",
+						Device: ptr.To("oda"),
+						VolumeSource: computev1alpha1.VolumeSource{
+							VolumeRef: &corev1.LocalObjectReference{Name: encrypted.Name},
+						},
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, machine)).To(Succeed())
+		DeferCleanup(k8sClient.Delete, machine)
+
+		volumes := func() []string {
+			if len(srv.Machines) != 1 {
+				return nil
+			}
+			_, iriMachine := GetSingleMapEntry(srv.Machines)
+			return encryptionData(iriMachine.Spec.Volumes)
+		}
+		Eventually(volumes).Should(HaveExactElements("encrypted=old-passphrase"))
+
+		// The runtime lists volumes in the order of their attach, so the
+		// second volume comes behind the encrypted one.
+		By("attaching the second volume")
+		base := machine.DeepCopy()
+		machine.Spec.Volumes = append(machine.Spec.Volumes, computev1alpha1.Volume{
+			Name:   "other",
+			Device: ptr.To("odb"),
+			VolumeSource: computev1alpha1.VolumeSource{
+				VolumeRef: &corev1.LocalObjectReference{Name: other.Name},
+			},
+		})
+		Expect(k8sClient.Patch(ctx, machine, client.MergeFrom(base))).To(Succeed())
+		Eventually(volumes).Should(HaveExactElements("encrypted=old-passphrase", "other="))
+
+		By("pointing the volume to the secret with the new passphrase")
+		volumeBase := encrypted.DeepCopy()
+		encrypted.Spec.Encryption.SecretRef.Name = rotatedSecret.Name
+		Expect(k8sClient.Patch(ctx, encrypted, client.MergeFrom(volumeBase))).To(Succeed())
+
+		// A detach and attach would move the volume behind the other one.
+		By("waiting for the new passphrase without the volume changing its place")
+		Eventually(volumes).Should(HaveExactElements("encrypted=new-passphrase", "other="))
+	})
+
 	It("should reconcile machine when prefix transitions to allocated", func(ctx SpecContext) {
 		By("creating a network")
 		network := &networkingv1alpha1.Network{
